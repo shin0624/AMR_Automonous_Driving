@@ -1,9 +1,10 @@
 using System;
-
+using Unity.Collections;
+using Unity.VisualScripting;
 using UnityEngine;
 using UnityEngine.AI;
 
-[RequireComponent(typeof(NavMeshAgent))]
+[RequireComponent(typeof(NavMeshAgent), typeof(VirtualSensor), typeof(MotionController))]   
 public class AMRController : MonoBehaviour
 {
     // AMR 현재 주행 단계 관리 스크립트
@@ -14,6 +15,8 @@ public class AMRController : MonoBehaviour
         Idle,
         Planning,
         Moving, 
+        Slowing,
+        Stopped,
         Arrived,
         Blocked
     }
@@ -23,16 +26,30 @@ public class AMRController : MonoBehaviour
     [SerializeField, Min(0.01f)] private float targetSampleRadius = 0.25f; // 목표를 Navmesh 위로 투영할 때 허용하는 최대 거리. 값이 크면 벽 너머나 다른 위치로 잘못 투영될 수 있음
     [SerializeField, Min(0.01f)] private float arrivalTolerance = 0.2f; // 남은 경로 거리와 실제 목표 거리가 모두 이 값 이하여야 도착으로 간주
 
+    [SerializeField, Min(0.01f)] private float cautionDistance = 2.0f; // 객체와의 거리가 이 값에 다다를 경우 감속 
+    [SerializeField, Min(0.01f)] private float stopDistance = 1.0f; // 객체와의 거리가 이 값에 다다를 경우 정지
+    [SerializeField, Min(0.0f)] private float clearStabilityTime = 0.4f; // 정지 위험이 사라져도 이 시간동안 안전한 상태가 유지되어야 AMR의 다음 행동 재개가 가능함.
+    [SerializeField, Min(0.01f)] private float maxSensorAge = 0.2f; // 센서 갱신 지연 허용 한계값(마지막 스캔 이후 0.2초가 넘었다면 새 장애물이 amr 앞에 있을 수 있음)
+
     public DriveState State {get; private set;} =DriveState.Idle;
+    public RiskLevel CurrentRisk {get;private set;} = RiskLevel.Clear;
+
     public event Action DestinationReached; // 도착 시 외부 시스템이 구독할 수 있는 이벤트
+    public event Action<DriveState> StateChanged; // AMR 상태 변경 시 외부 시스템이 구독할 수 있는 이벤트
 
     private NavMeshAgent agent; // AMR
+    private VirtualSensor sensor; // 가상센서
+    private MotionController motion; // 모션 컨트롤러
+
     private Vector3 goal; //목적지 좌표
     private bool missionActive; /// 임무 달성 여부
+    private float clearSince = -1.0f;
 
     private void Awake()
     {
-        agent = GetComponent<NavMeshAgent>();    
+        agent = GetComponent<NavMeshAgent>();
+        sensor = GetComponent<VirtualSensor>();
+        motion = GetComponent<MotionController>(); 
     }
 
     void Start()
@@ -56,8 +73,16 @@ public class AMRController : MonoBehaviour
             return;
         }
 
+        if(!sensor.isActiveAndEnabled) // 센서 비활성화 상태일 때
+        {
+            motion.Stop();
+            SetState(DriveState.Stopped);
+            return;
+        }
+
         if(agent.pathPending) // 경로 계산이 진행 중일 때에는 결과를 판정하지 않고 그냥 리턴하여 업데이트문이 재귀할 수 있도록 한다.
         {
+            motion.Stop();
             return;
         }
 
@@ -67,7 +92,7 @@ public class AMRController : MonoBehaviour
             return;
         }
 
-        if(State == DriveState.Planning) // 경로 계산 진행 중이고ㅓ
+        if(State == DriveState.Planning) // 경로 계산 진행 중이고
         {
             if(!agent.hasPath) // 아직 계산완료된 경로가 없다면
             {
@@ -75,10 +100,50 @@ public class AMRController : MonoBehaviour
                 return; //리턴한번 하고 hasPath == true일 때 아래 진행
             }
 
-            agent.isStopped = false;
-            State = DriveState.Moving;
-            Debug.Log("AMR Moving.", this);
+            // agent.isStopped = false;
+            // State = DriveState.Moving;
+            // Debug.Log("AMR Moving.", this);
+
+            // 경로 계산 결과 새 경로가 나왔다면, 그 직후 해당 진행방향으로 센서 재감지 시작
+            // 이전 프레임의 forward 기준 결과로 바로 출발하지 않도록 한다.
+            sensor.Scan(); 
         }
+
+        if(Time.time - sensor.LastScanTime > maxSensorAge)// 가상 센서의 인터벌은 0.05초이며, 직전 스캔 이후 0.2초 이상이 경과했다면 AMR 앞에 다른 장애물이 있는지 알 수 없으므로, 이전의 Clear 판정으로 계속 주행하지 않도록 한다.
+        {
+            CurrentRisk = RiskLevel.Stop; // Stop은 센서 데이터 갱신이 오래되었을 때, 또는 장애물이 있을 때를 같이 취급
+            clearSince = -1.0f;
+            motion.Stop();
+            SetState(DriveState.Stopped);
+            return;
+        }
+
+        CurrentRisk = LocalPlanner.EvaluateRisk(sensor.Detections, cautionDistance, stopDistance); 
+
+        if(CurrentRisk == RiskLevel.Stop)
+        {
+            clearSince = -1.0f;
+            motion.Stop();
+            SetState(DriveState.Stopped);
+            return;
+        }
+
+        if(State == DriveState.Stopped) // 정지상태에서 위험이 사라진 뒤 일정 시간 안전해야 다시 활동을 재개
+        {
+            if(clearSince < 0.0f)
+            {
+                clearSince =Time.time;
+
+            }
+
+            if(Time.time - clearSince < clearStabilityTime)
+            {
+                motion.Stop();
+                return;
+            }
+            clearSince = -1.0f;
+        }
+
 
         float remaining = agent.remainingDistance; //Agent의 현재 경로에서 현위치와 목적지 간 거리를 저장
         bool finiteDistance = !float.IsInfinity(remaining) && !float.IsNaN(remaining); //거리는 유한하고 NaN이 아니어야 함
@@ -90,7 +155,36 @@ public class AMRController : MonoBehaviour
         {
             CompleteMission(); //SetDestination()의 반환값만으로 경로 성공을 판단하지 않고, 계산 대기가 끝난 후 PathComplete를 확인
             //도착도 남은 경로 거리와 실제 목표 근접 조건을 모두 확인
+            return;
         }
+
+        if(CurrentRisk == RiskLevel.Caution)
+        {
+            clearSince = -1f;
+            motion.ResumeSlow();
+            SetState(DriveState.Slowing);
+            return;
+        }
+        
+        // 감속 상태에서 정상 속도로 돌아갈 때도 경계값 진동을 줄인다.
+        if (State == DriveState.Slowing)
+        {
+            if (clearSince < 0f)
+            {
+                clearSince = Time.time;
+            }
+
+            if (Time.time - clearSince < clearStabilityTime)
+            {
+                motion.ResumeSlow();
+                return;
+            }
+        }
+
+        clearSince = -1f;
+        motion.ResumeNormal();
+        SetState(DriveState.Moving);
+
 
     }
 
@@ -130,7 +224,9 @@ public class AMRController : MonoBehaviour
             return true;
         }
 
-        agent.isStopped = true; // 경로 계산 중에는 AMR을 멈춘 상태로 둔다.
+        //agent.isStopped = true; // 경로 계산 중에는 AMR을 멈춘 상태로 둔다.
+
+        motion.Stop();
 
         if(!agent.SetDestination(goal)) // 설정한 목적지 좌표를 Destination으로 설정할 수 없다면 false (agnet.SetDestination(goal)이 true이면 요청 접수를 의미하며, 이 요청이 완전한 경로인지는 업데이트문에서 확인할 것.)
         {
@@ -139,7 +235,7 @@ public class AMRController : MonoBehaviour
         }
 
         missionActive = true;
-        State = DriveState.Planning;
+        SetState(DriveState.Planning);
         Debug.Log($"AMR Path requested : {goal}", this);
         return true;
 
@@ -150,22 +246,25 @@ public class AMRController : MonoBehaviour
     {
         missionActive = false;
 
+        CurrentRisk = RiskLevel.Clear;
+        clearSince = -1.0f;
+
+        motion.Stop();
+
         if(agent != null && agent.enabled && agent.isOnNavMesh)
         {
-            agent.isStopped = true;
             agent.ResetPath(); // 임무 취소 또는 교체 때에만 기존 경로를 리셋한다.
         }
 
-        State = DriveState.Idle;
+        SetState(DriveState.Idle);
     }
 
     private void CompleteMission()
     {
         missionActive = false; // 먼저 임무를 비활성화 하여 도착 이벤트가 다음 프레임에 반복되지 않게 한다.
 
-        agent.isStopped = true;
-
-        State = DriveState.Arrived;
+        motion.Stop();
+        SetState(DriveState.Arrived);
 
         Debug.LogWarning("AMR arrived.", this);
         DestinationReached?.Invoke(); // 도착 이벤트 호출(이벤트 구독자가 있을 때에만 호출)
@@ -174,13 +273,30 @@ public class AMRController : MonoBehaviour
     private void Block(string reason) // AMR 이동이 막혔을 때
     {
         missionActive = false;// 플래그 FALSE 표시로 변경
+        motion.Stop();
+        SetState(DriveState.Blocked);
 
-        if(agent != null && agent.enabled && agent.isOnNavMesh)
+        Debug.LogWarning($"AMR Blocked : {reason}", this);
+    }
+
+
+    private void SetState(DriveState nextState)
+    {
+        if(State == nextState)
         {
-            agent.isStopped = true; // 스톱 플래그 TRUE로 변경
+            return; // 같은 상태를 매 프레임 재기록하거나 이벤트로 보내지 않는다.
         }
 
-        State = DriveState.Blocked;
-        Debug.LogWarning($"AMR Blocked : {reason}", this);
+        State = nextState;
+        Debug.Log($"AMR state : {State}", this);
+        StateChanged?.Invoke(State);
+    }
+
+    private void OnValidate() {
+        //감속 거리와 정지 거리의 순서를 인스펙터에서도 보장.
+        if(cautionDistance  <= stopDistance)
+        {
+            cautionDistance = stopDistance + 0.1f;
+        }
     }
 }

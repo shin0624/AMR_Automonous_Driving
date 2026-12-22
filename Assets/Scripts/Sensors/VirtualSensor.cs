@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using Unity.VisualScripting;
 using UnityEngine;
 using UnityEngine.AI;
 
@@ -59,6 +58,7 @@ public class VirtualSensor : MonoBehaviour
 
     public IReadOnlyList<ObstacleInfo> Detections => detections; // 다른 컴포넌트가 최신 스캔 결과를 읽을 수 있되, 원본 리스트에는 접근하지 않고 외부 읽기 전용 리스트에만 접근할 수 있게 선언
     public int DetectedCount => detectedCount;
+    public float LastScanTime {get;private set;} = float.NegativeInfinity; // 마지막으로 센서 스캔을 완료한 시간. amr 상태 제어 시 오래된 감지 결과를 다루지 않고 최신 상태만 다루도록 하기 위해 사용
 
     void Awake()
     {
@@ -179,11 +179,14 @@ public class VirtualSensor : MonoBehaviour
         }
 
         detectedCount = detections.Count;
+
+        LastScanTime = Time.time; // 객체가 하나도 스캔되지 않았을 때에도 스캔이라는 액션은 정상적으로  완료된 것으로 간주.
     
     }
 
-    private Vector3 GetTravelDirection() // AMR의 방향을 구하는 메서드.
+    private Vector3 GetTravelDirection() // AMR의 방향을 구하는 메서드. AMR 센서에 객체가 탐지되어 정지했을 때, 현재 경로의 다음 조향 목표를 우선하도록 한다. -> 작업자나 로봇이 비켜난 후 새로 향할 방향을 기준으로 위험을 다시 판단해야 하기 때문. 
     {
+        /*
         // AMR이 주행 중이면 실제 이동방향을 우선한다.
         Vector3 direction = agent.velocity; 
         direction.y = 0.0f;
@@ -205,6 +208,37 @@ public class VirtualSensor : MonoBehaviour
         }
 
         return direction.normalized;
+        */
+
+        Vector3 direction = Vector3.zero;
+
+        if(agent.enabled && agent.isOnNavMesh && agent.hasPath && !agent.pathPending) // 목적지까지 가는 완전한 경로가 존재한다면 다음 목표로 향하는 방향을 우선한다. 정지 중에도 앞으로 이동할 방향을 기준으로 장애물을 평가할 수 있다., 
+        {
+            direction = agent.steeringTarget - transform.position; // 다음 목표로 향하는 방향 계산(현재 조향목표 위치값 - amr 자신 위치값의 방향벡터)
+            direction.y = 0.0f;
+            
+        }
+
+        if(direction.sqrMagnitude < 0.01f) // 조향 목표가 현재 위치와 거의 같으면
+        {
+            direction = agent.velocity; // 실제 이동방향을 사용. (네비메시에이전트의 velocity는 속력과 이동방향을 모두 갖는 벡터 값. ) <-> NavMeshAgent.speed는 flaot 형 최대 이동속력이고, 방향 정보가 없으며 실제 현재 속도가 아닌 목표 한계치를 의미.
+                                        // -> 월드좌표계 기준 에이전트의 현재 이동방향과 초당 이동거리(m/s)를 나타낸다.
+                                        // velocity.magnitude : 방향을 제외한 순수 스칼라값 이동속력 값
+                                        // velocity.normalized : 벡터 정규화를 거친 크기가 1인 단위벡터 형태의 순수 이동방향 값
+            direction.y = 0.0f;
+        }
+
+        if(direction.sqrMagnitude < 0.01f && !agent.hasPath )
+        {
+            direction = transform.forward;
+            direction.y = 0.0f;
+        }
+
+        return direction.normalized;
+
+
+        
+
     }
 
     private bool IsInTravelCorridor(Vector3 origin, Vector3 point, Vector3 direction)// 현재 적절한 진행방향인지를 반환하는 메서드.

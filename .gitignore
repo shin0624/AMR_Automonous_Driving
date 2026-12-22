@@ -82,3 +82,4 @@ crashlytics-build.properties
 *.meta
 /Packages
 *.inputactions
+/Assets/Prefabs/AMR_Asset
