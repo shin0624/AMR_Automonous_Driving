@@ -11,6 +11,7 @@ using UnityEngine.AI;
         public readonly float Distance; // SensorOrigin에서 콜라이더의 가장 가까운 표면까지의 거리.
         public readonly bool IsInTravelCorridor; // 진행구간(AMR이 지금 향하는 방향 앞쪽에 잡아 둔 가상의 띠 모양 영역)
         public readonly float Timestamp;
+        public readonly bool CanReplanAround; // 해당 객체에 활성화된 Carving NavMeshObstacle이 있는지 기록하는 변수(감지된 객체가 실제로 Carving 가능한 장애물인지 기록하기 위함)
 
         public ObstacleInfo(
             int objectId,
@@ -19,7 +20,9 @@ using UnityEngine.AI;
             Vector3 closestPoint,
             float distance,
             bool isInTravelCorridor,
+            bool canReplanAround,
             float timestamp
+            
         )
         {
             ObjectId = objectId;
@@ -28,7 +31,8 @@ using UnityEngine.AI;
             ClosestPoint = closestPoint;
             Distance = distance;
             IsInTravelCorridor = isInTravelCorridor;
-            Timestamp = timestamp; 
+            CanReplanAround = canReplanAround;
+            Timestamp = timestamp;
         }
         
     }
@@ -139,6 +143,10 @@ public class VirtualSensor : MonoBehaviour
 
             bool inCorridor = IsInTravelCorridor(origin, closestPoint, direction);
 
+            NavMeshObstacle navObstacle = owner.GetComponent<NavMeshObstacle>(); // Collider만 있는 객체는 SetDestination()을 다시 호출해도 장애물 회피가 가능한 새로운 NavMesh 경로로 바뀐다고 보장할 수 없기에, Carving을 활성화한 NavMeshObstacle을 장애물로 사용
+
+            bool canReplanAround = navObstacle != null && navObstacle.isActiveAndEnabled && navObstacle.carving;
+
             detections.Add(new ObstacleInfo(
                 objectId,
                 kind,
@@ -146,7 +154,9 @@ public class VirtualSensor : MonoBehaviour
                 closestPoint,
                 distance,
                 inCorridor,
+                canReplanAround,
                 Time.time
+                
             ));
 
             objectNames[objectId] = owner.name;
@@ -221,23 +231,18 @@ public class VirtualSensor : MonoBehaviour
 
         if(direction.sqrMagnitude < 0.01f) // 조향 목표가 현재 위치와 거의 같으면
         {
-            direction = agent.velocity; // 실제 이동방향을 사용. (네비메시에이전트의 velocity는 속력과 이동방향을 모두 갖는 벡터 값. ) <-> NavMeshAgent.speed는 flaot 형 최대 이동속력이고, 방향 정보가 없으며 실제 현재 속도가 아닌 목표 한계치를 의미.
-                                        // -> 월드좌표계 기준 에이전트의 현재 이동방향과 초당 이동거리(m/s)를 나타낸다.
-                                        // velocity.magnitude : 방향을 제외한 순수 스칼라값 이동속력 값
-                                        // velocity.normalized : 벡터 정규화를 거친 크기가 1인 단위벡터 형태의 순수 이동방향 값
-            direction.y = 0.0f;
-        }
-
-        if(direction.sqrMagnitude < 0.01f && !agent.hasPath )
-        {
+            // direction = agent.velocity; // 실제 이동방향을 사용. (네비메시에이전트의 velocity는 속력과 이동방향을 모두 갖는 벡터 값. ) <-> NavMeshAgent.speed는 flaot 형 최대 이동속력이고, 방향 정보가 없으며 실제 현재 속도가 아닌 목표 한계치를 의미.
+            //                             // -> 월드좌표계 기준 에이전트의 현재 이동방향과 초당 이동거리(m/s)를 나타낸다.
+            //                             // velocity.magnitude : 방향을 제외한 순수 스칼라값 이동속력 값
+            //                             // velocity.normalized : 벡터 정규화를 거친 크기가 1인 단위벡터 형태의 순수 이동방향 값
+            // direction.y = 0.0f;
+            
             direction = transform.forward;
             direction.y = 0.0f;
         }
 
+
         return direction.normalized;
-
-
-        
 
     }
 

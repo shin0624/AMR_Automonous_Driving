@@ -1,5 +1,4 @@
 using System;
-using Unity.Collections;
 using Unity.VisualScripting;
 using UnityEngine;
 using UnityEngine.AI;
@@ -17,6 +16,7 @@ public class AMRController : MonoBehaviour
         Moving, 
         Slowing,
         Stopped,
+        Replanning,
         Arrived,
         Blocked
     }
@@ -31,8 +31,15 @@ public class AMRController : MonoBehaviour
     [SerializeField, Min(0.0f)] private float clearStabilityTime = 0.4f; // 정지 위험이 사라져도 이 시간동안 안전한 상태가 유지되어야 AMR의 다음 행동 재개가 가능함.
     [SerializeField, Min(0.01f)] private float maxSensorAge = 0.2f; // 센서 갱신 지연 허용 한계값(마지막 스캔 이후 0.2초가 넘었다면 새 장애물이 amr 앞에 있을 수 있음)
 
+    [SerializeField, Min(0.1f)] private float persistentBlockageTime = 2.0f; // Carving이 경로 재계산에 반영될 시간을 주고, 같은 경로를 매 프레임 요청하지 않도록 임계를 설정
+    [SerializeField, Min(0.1f)] private float replanInterval = 1.0f;
+
+
     public DriveState State {get; private set;} =DriveState.Idle;
     public RiskLevel CurrentRisk {get;private set;} = RiskLevel.Clear;
+
+    public bool SensorDataStale {get; private set;}// 센서 갱신 오류 (장애물 경로 차단에 의한 경로 재계산과  실제 장애물 위험과 별도로 표시하기 위한 변수)
+    public int ReplanCount {get; private set;} //경로 재계산 횟수
 
     public event Action DestinationReached; // 도착 시 외부 시스템이 구독할 수 있는 이벤트
     public event Action<DriveState> StateChanged; // AMR 상태 변경 시 외부 시스템이 구독할 수 있는 이벤트
@@ -43,7 +50,11 @@ public class AMRController : MonoBehaviour
 
     private Vector3 goal; //목적지 좌표
     private bool missionActive; /// 임무 달성 여부
+    private bool pathFailureLogged;
     private float clearSince = -1.0f;
+
+    private float persistentBlockSince = -1.0f; 
+    private float lastPathRequestTime = float.NegativeInfinity; // 목적지 경로 계산 요청 시간
 
     private void Awake()
     {
@@ -67,75 +78,111 @@ public class AMRController : MonoBehaviour
             return;
         }
 
-        if(!agent.enabled || !agent.isOnNavMesh) // Agent가 NavMesh를 벗어난다면 이동 명령을 더이상 보내지 않는다.
+        if(!agent.enabled || !agent.isOnNavMesh)
         {
-            Block("AMR left the active NavMesh");
+            StopWithError("AMR left the active NavMesh.");
             return;
         }
 
-        if(!sensor.isActiveAndEnabled) // 센서 비활성화 상태일 때
+        if(!sensor.isActiveAndEnabled)
         {
-            motion.Stop();
-            SetState(DriveState.Stopped);
-            return;
-        }
-
-        if(agent.pathPending) // 경로 계산이 진행 중일 때에는 결과를 판정하지 않고 그냥 리턴하여 업데이트문이 재귀할 수 있도록 한다.
-        {
-            motion.Stop();
-            return;
-        }
-
-        if(agent.pathStatus != NavMeshPathStatus.PathComplete) // Agents에 설정된 경로가 목적지까지 완전히 이어지지 않은 경우에는 주행에 사용하지 않음.
-        {
-            Block($"Path is not complete : {agent.pathStatus}");
-            return;
-        }
-
-        if(State == DriveState.Planning) // 경로 계산 진행 중이고
-        {
-            if(!agent.hasPath) // 아직 계산완료된 경로가 없다면
-            {
-                Block("Path calculation finished without a path");
-                return; //리턴한번 하고 hasPath == true일 때 아래 진행
-            }
-
-            // agent.isStopped = false;
-            // State = DriveState.Moving;
-            // Debug.Log("AMR Moving.", this);
-
-            // 경로 계산 결과 새 경로가 나왔다면, 그 직후 해당 진행방향으로 센서 재감지 시작
-            // 이전 프레임의 forward 기준 결과로 바로 출발하지 않도록 한다.
-            sensor.Scan(); 
-        }
-
-        if(Time.time - sensor.LastScanTime > maxSensorAge)// 가상 센서의 인터벌은 0.05초이며, 직전 스캔 이후 0.2초 이상이 경과했다면 AMR 앞에 다른 장애물이 있는지 알 수 없으므로, 이전의 Clear 판정으로 계속 주행하지 않도록 한다.
-        {
-            CurrentRisk = RiskLevel.Stop; // Stop은 센서 데이터 갱신이 오래되었을 때, 또는 장애물이 있을 때를 같이 취급
+            SensorDataStale = true;
             clearSince = -1.0f;
             motion.Stop();
             SetState(DriveState.Stopped);
+            
             return;
         }
 
-        CurrentRisk = LocalPlanner.EvaluateRisk(sensor.Detections, cautionDistance, stopDistance); 
+        if(State == DriveState.Blocked) // 대체경로가 없을 경우
+        {
+            motion.Stop();
+            TryReplan(); // 제자리에 머물면서 인터벌에 맞추어 경로 재탐색 시도
+
+            return;
+        }
+
+        if(agent.pathPending)
+        {
+            motion.Stop();
+            return;
+        }
+
+        if(State == DriveState.Planning || State == DriveState.Replanning)
+        {
+            if(agent.pathStatus != NavMeshPathStatus.PathComplete || !agent.hasPath)
+            {
+                EnterBlocked($"Path is not completed : {agent.pathStatus}");
+                return;
+            }
+
+            bool wasReplanning = State == DriveState.Replanning;
+            pathFailureLogged = false;
+
+            sensor.Scan(); // 새 경로의 조향 방향 재감지 및 다음 출발 여부 판단
+
+            if(wasReplanning)
+            {
+                clearSince = -1.0f;
+                SetState(DriveState.Stopped); // 대체경로가 생겨도 센서 확인과 안정화 단계 이전에는 출발 
+            }
+        }
+        else if(agent.pathStatus != NavMeshPathStatus.PathComplete || !agent.hasPath) // 이동 중 기존 경로가 무효가 될 경우, 정지 후 재요청.
+        {
+            motion.Stop();
+            SetState(DriveState.Stopped);
+            TryReplan();
+
+            return;
+        }
+
+        if(Time.time - sensor.LastScanTime > maxSensorAge)
+        {
+            // 실제 장애물을 찾아서 내려진 Stop명령과 센서 데이터 오류로 인한 명령을 구분
+            SensorDataStale = true;
+            clearSince = -1.0f;
+            motion.Stop();
+            SetState(DriveState.Stopped);
+
+            return;
+        }
+
+        SensorDataStale = false;
+        CurrentRisk = LocalPlanner.EvaluateRisk(sensor.Detections, cautionDistance, stopDistance);
 
         if(CurrentRisk == RiskLevel.Stop)
         {
             clearSince = -1.0f;
             motion.Stop();
             SetState(DriveState.Stopped);
+
+            if(LocalPlanner.HasCarvingBlocker(sensor.Detections, stopDistance)) // carving 가능한 장애물들이 계속 경로를 막을 때에만 재탐색
+            {
+                if(persistentBlockSince < 0.0f)
+                {
+                    persistentBlockSince = Time.time;
+                }
+                if(Time.time - persistentBlockSince >= persistentBlockageTime) // 2초 이상 같은 위치에 장애물이 있다면 재탐색 시도
+                {
+                    TryReplan();
+                }
+            }
+            else
+            {
+                persistentBlockSince = 1.0f; // 일시적으로 횡단하는 작업자 등은 양보하고 기다릴 수있게 한다.
+            }
+
             return;
         }
 
-        if(State == DriveState.Stopped) // 정지상태에서 위험이 사라진 뒤 일정 시간 안전해야 다시 활동을 재개
+        persistentBlockSince = -1.0f;
+
+        if(State == DriveState.Stopped) // 정지 위험이 해소된 상태가 일정 시간 유지되어야 출발할 수 있음.
         {
             if(clearSince < 0.0f)
             {
-                clearSince =Time.time;
-
+                clearSince = Time.time;
             }
-
             if(Time.time - clearSince < clearStabilityTime)
             {
                 motion.Stop();
@@ -144,47 +191,42 @@ public class AMRController : MonoBehaviour
             clearSince = -1.0f;
         }
 
+        float remaining = agent.remainingDistance;
+        bool finiteDistance = !float.IsInfinity(remaining) && !float.IsNaN(remaining);
 
-        float remaining = agent.remainingDistance; //Agent의 현재 경로에서 현위치와 목적지 간 거리를 저장
-        bool finiteDistance = !float.IsInfinity(remaining) && !float.IsNaN(remaining); //거리는 유한하고 NaN이 아니어야 함
-
-        bool nearGoal = Vector3.Distance(transform.position, goal) <= arrivalTolerance; // 경로 상 남은 거리와 실제 목표까지의 거리를 함께 확인.
-        // 하나만 확인하면 미완성 경로나 목표 근처의 다른 위치를 도착으로 오인할 수 있음
+        bool nearGoal = Vector3.Distance(transform.position, goal) <= arrivalTolerance;
 
         if(finiteDistance && remaining <= arrivalTolerance && nearGoal)
         {
-            CompleteMission(); //SetDestination()의 반환값만으로 경로 성공을 판단하지 않고, 계산 대기가 끝난 후 PathComplete를 확인
-            //도착도 남은 경로 거리와 실제 목표 근접 조건을 모두 확인
+            CompleteMission();
             return;
         }
 
         if(CurrentRisk == RiskLevel.Caution)
         {
-            clearSince = -1f;
+            clearSince = -1.0f;
             motion.ResumeSlow();
             SetState(DriveState.Slowing);
+
             return;
         }
-        
-        // 감속 상태에서 정상 속도로 돌아갈 때도 경계값 진동을 줄인다.
-        if (State == DriveState.Slowing)
+
+        if(State == DriveState.Slowing)
         {
-            if (clearSince < 0f)
+            if(clearSince < 0.0f)
             {
                 clearSince = Time.time;
             }
-
-            if (Time.time - clearSince < clearStabilityTime)
+            if(Time.time - clearSince < clearStabilityTime)
             {
                 motion.ResumeSlow();
                 return;
             }
         }
 
-        clearSince = -1f;
+        clearSince = -1.0f;
         motion.ResumeNormal();
         SetState(DriveState.Moving);
-
 
     }
 
@@ -203,41 +245,35 @@ public class AMRController : MonoBehaviour
     {
         CancelMission();//새 임무 시작 전에 이전 경로와 상태를 정리한다,
 
+        ReplanCount = 0;
+
+        pathFailureLogged = false;
+
+        lastPathRequestTime = float.NegativeInfinity;
+        
+
         if(!agent.enabled || !agent.isOnNavMesh) // AMR 오브젝트 비활성화 또는 네비메시 위에 없으면
         {
-            Block("AMR is not on an active NavMesh");
+            StopWithError("AMR is not on an active NavMesh");
             return false;
         }
 
         if(!NavMesh.SamplePosition(requestedPosition, out NavMeshHit hit, targetSampleRadius, agent.areaMask)) // 목적지가 NavMesh 바로 위에 있지 않아도 작은 범위 안에서 유효 위치를 찾는다.
         {
-            Block("Destination is outside the allowed NavMesh sample range.");//만약 유효 위치가 아닌 경우, false 반환.
+            StopWithError("Destination is outside the allowed NavMesh sample range.");//만약 유효 위치가 아닌 경우, false 반환.
             return false;
         }
 
         goal = hit.position;
+        missionActive = true;
 
         if(Vector3.Distance(transform.position, goal) <= arrivalTolerance) // 시작점이 이미 목적지와 가깝다면(0.2이하 거리)불필요한 경로 요청 없이 완료 처리
         {
-            missionActive = true;
             CompleteMission();
             return true;
         }
 
-        //agent.isStopped = true; // 경로 계산 중에는 AMR을 멈춘 상태로 둔다.
-
-        motion.Stop();
-
-        if(!agent.SetDestination(goal)) // 설정한 목적지 좌표를 Destination으로 설정할 수 없다면 false (agnet.SetDestination(goal)이 true이면 요청 접수를 의미하며, 이 요청이 완전한 경로인지는 업데이트문에서 확인할 것.)
-        {
-            Block("NavMeshAgent rejected the path requrest.");
-            return false;
-        }
-
-        missionActive = true;
-        SetState(DriveState.Planning);
-        Debug.Log($"AMR Path requested : {goal}", this);
-        return true;
+        return RequestPath(false);
 
 
     }
@@ -247,6 +283,11 @@ public class AMRController : MonoBehaviour
         missionActive = false;
 
         CurrentRisk = RiskLevel.Clear;
+
+        SensorDataStale = false;
+        
+        persistentBlockageTime = -1.0f;
+
         clearSince = -1.0f;
 
         motion.Stop();
@@ -290,6 +331,62 @@ public class AMRController : MonoBehaviour
         State = nextState;
         Debug.Log($"AMR state : {State}", this);
         StateChanged?.Invoke(State);
+    }
+
+    private bool RequestPath(bool isReplan) //AMR의 현재 목적지 경로 재탐색을 요청하고, 해당 요청이 접수되었는지 확인하는 메서드
+    {
+        motion.Stop();
+        lastPathRequestTime = Time.time; // 요청 시각기록 
+
+        if(isReplan) // 해당 요청이 재탐색 요청일 경우  (첫 경로 요청은 재탐색 횟수에 포함하지 않는다)
+        {
+            ReplanCount++;
+        }
+
+        if(!agent.SetDestination(goal)) // 경로 재탐색 요청이 FALSE일 경우
+        {
+            EnterBlocked("NavMeshAgent rejected the path request.");
+            return false;
+        }
+
+        clearSince = -1.0f;
+        SetState(isReplan ? DriveState.Replanning : DriveState.Planning); // 경로 재탐색 요청이 TRUE인 경우 해당 상태로 전환
+
+        Debug.Log(isReplan ? $"AMR Replan requrested ({ReplanCount}) : {goal}" : $"AMR path requrested : {goal}", this);
+
+        return true;
+    }
+
+    private void TryReplan() // 경로 재탐색 요청을 전달하는 메서드
+    {
+        if(Time.time - lastPathRequestTime < replanInterval)//간격 안지나서 계속 호출할 경우 리턴
+        {
+            return;
+        }
+
+        RequestPath(true);
+    }
+
+    private void EnterBlocked(string reason)
+    {
+        motion.Stop();
+        SetState(DriveState.Blocked);
+        clearSince = -1.0f;
+
+        if(!pathFailureLogged)
+        {
+            Debug.LogWarning($"AMR blocked : {reason}, this");
+            pathFailureLogged = true;
+        }
+    }
+
+    private void StopWithError(string reason) // NavMesh 이탈 또는 잘못된 목적지 등 재시도 불가한 요청일 경우 이유와 함께 종료를 반환
+    {
+        missionActive = false;
+        motion.Stop();
+        SetState(DriveState.Blocked);
+        Debug.LogWarning($"AMR error {reason}", this);
+
     }
 
     private void OnValidate() {

@@ -39,5 +39,17 @@ public static class LocalPlanner
 
         return result;
     }
+
+    public static bool HasCarvingBlocker(IReadOnlyList<ObstacleInfo> detections, float stopDistance) // 현재 진행 경로 상 carving 가능한 장애물 객체가 있는지 여부를 반환하는 메서드
+    {
+        foreach(ObstacleInfo obstacle in detections)
+        {
+            if(obstacle.IsInTravelCorridor && obstacle.Distance <= stopDistance && obstacle.CanReplanAround)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
         
 }
